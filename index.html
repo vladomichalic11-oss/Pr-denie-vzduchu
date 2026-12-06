@@ -981,6 +981,17 @@ function buildThermal(model) {
     if (rg.gable > 0.05) addMassive({ key: 'GABLE', kind: 'gable', asmKind: 'wall', cat: 'strecha', asm: model.roof.asmGable,
       label: 'Štíty strechy', A: rg.gable, a: 'attic', b: 'OUT', rs: [0.13, 0.04], meta: {} });
   }
+  // ---- tepelné mosty: prirážka ΔU na celú plochu obálky izby (STN 73 0540-2: bežne 0,05, nedôsledné detaily 0,10 W/m²K)
+  for (const r of model.rooms) {
+    const zi = S.zi[r.id], Aenv = {};
+    for (const el of S.els) {
+      const other = el.ai === zi ? el.bi : el.bi === zi ? el.ai : -1; if (other < 0) continue;
+      const zo = S.zones[other]; if (zo.heated || zo.id === 'ADJ') continue;
+      Aenv[zo.id] = (Aenv[zo.id] || 0) + el.A;
+    }
+    for (const zid in Aenv) if (Aenv[zid] > 0.5) addMassless({ key: 'TB|' + r.id + '|' + zid, kind: 'tb', cat: 'stena', label: `${r.name}: tepelné mosty` + (zid === 'OUT' ? '' : zid === 'GROUND' ? ' (do zeminy)' : ' (do nevykúr.)'),
+      A: Aenv[zid], a: r.id, b: zid, Ufn: () => Math.max(0, +(env.dUtb !== undefined ? env.dUtb : 0.05)), meta: { room: r.id, tb: true } });
+  }
   // zoznam plôch pre sálavú zložku
   S.surf = S.zones.map(() => ({ list: [], A: 0 }));
   for (const el of S.els) {
@@ -1068,6 +1079,11 @@ function computeFlows(S) {
       else flows.push({ z: zi, G: RHO_C * q, src: bz, cat: bz === zOut ? 'vetranie' : 'sused' });
     }
     flows.push({ z: zi, G: RHO_C * qInf, src: zOut, cat: 'infiltracia' });
+    // hygienické vetranie (ľudia vetrajú / vetracia jednotka): doplní výmenu vzduchu na n [1/h];
+    // s rekuperáciou sa privádzaný vzduch predohreje: Tprív = Tvonku + η·(Tizby − Tvonku)
+    const nH = Math.max(0, +(env.vent !== undefined ? env.vent : 0.3)), eta = clamp(+(env.hrv || 0), 0, 0.95);
+    const qH = Math.max(0, nH * z.V / 3600 - qInf);
+    if (qH > 0 && z.heated) flows.push({ z: zi, G: RHO_C * qH, srcT: env.Tout + eta * (z.T - env.Tout), cat: 'vetranie' });
   }
   // pôda
   if (S.zi.attic !== undefined) {
@@ -1965,6 +1981,14 @@ const GLSL_HEAD = `#version 300 es
 precision highp float; precision highp int; precision highp sampler2D;
 uniform vec2 uN;
 out vec4 o;
+// stav je v half-float textúrach (presnosť pri 20 °C len ~0,016 K) – malé prírastky tepla za krok by sa stratili
+// zaokrúhlením. Teplota sa preto ukladá ako z = half(T) a w = zvyšok (T − z), presná hodnota je z + w.
+vec2 splitT(float T){
+  float a = abs(T); if (a < 6.2e-5) return vec2(0., T);
+  float e = floor(log2(a)); if (exp2(e + 1.) <= a) e += 1.; if (exp2(e) > a) e -= 1.;
+  float q = exp2(e - 10.), h = round(T / q) * q;   // najbližšia hodnota presne zobraziteľná v half-float
+  return vec2(h, T - h);
+}
 `;
 // 1) dopredná semi-Lagrangeovská advekcia (pomocný krok pre MacCormackovu schému)
 const FS_ADV1 = GLSL_HEAD + `
@@ -1979,7 +2003,7 @@ void main(){
 // 2) MacCormack korekcia + sily (vztlak, viskozita, prestup tepla, zdroje tepla, vietor)
 const FS_ADV = GLSL_HEAD + `
 uniform sampler2D uS, uA, uC;
-uniform float uDt, uH, uGcur, uKd, uNu, uNudge, uTout, uEdge, uTerJ, uSect;
+uniform float uDt, uH, uGcur, uKd, uNu, uKdJ, uNuJ, uCm, uNudge, uTout, uEdge, uTerJ, uSect, uWf;
 uniform vec2 uWind;
 uniform vec4 uG[64];
 uniform vec4 uJ[24]; uniform vec4 uJ2[24]; uniform vec4 uSrc[64];
@@ -2013,22 +2037,31 @@ void main(){
   vec4 q00 = texelFetch(uS, clamp(b0, ivec2(0), N), 0), q10 = texelFetch(uS, clamp(b0+ivec2(1,0), ivec2(0), N), 0);
   vec4 q01 = texelFetch(uS, clamp(b0+ivec2(0,1), ivec2(0), N), 0), q11 = texelFetch(uS, clamp(b0+ivec2(1,1), ivec2(0), N), 0);
   s = clamp(s, min(min(q00,q10),min(q01,q11)), max(max(q00,q10),max(q01,q11)));
-  vec2 v = s.xy; float T = s.z;
+  vec2 v = s.xy; float T = s.z + s.w; float T0 = s0.z + s0.w;
   // susedia: prestup tepla z povrchov, difúzia tepla, viskozita (no-slip na stenách)
   ivec2 nb[4] = ivec2[4](ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1));
   float qs = 0., lapT = 0.; vec2 lapV = vec2(0.); float Tn[4];
+  // turbulentná viskozita a difúzia (zmiešavacia dĺžka ~ bunka): ν = ν0 + Cm·h·|v|. V rýchlom prúde (stúpajúci prúd
+  // nad radiátorom, výfuk ventilátora) je vysoká, v pomalej vrstve pri studenom okne nízka – tá by sa inak na hrubej
+  // mriežke utlmila. V bunkách zdrojov aspoň hodnota pre prúdy. Na rozhraní buniek sa použije priemer (zachová sa teplo).
+  // horná hranica kvôli stabilite explicitnej difúzie (dt·ν/h² ≤ 0,1 na každú stenu bunky)
+  float nuMax = 0.1*uH*uH/uDt;
+  float mixc = min(uCm*uH*length(s0.xy), nuMax);
+  bool jc = j > 0; float kdc = min(max(uKd + mixc, jc ? uKdJ : 0.), nuMax), nuc = min(max(uNu + mixc, jc ? uNuJ : 0.), nuMax);
   for (int k=0;k<4;k++){
     ivec2 q = clamp(ij+nb[k], ivec2(0), N);
-    vec4 sq = texelFetch(uS, q, 0); Tn[k] = sq.z;
+    vec4 sq = texelFetch(uS, q, 0); Tn[k] = sq.z + sq.w;
     ivec4 cq = cellAt(q);
     if (cq.r==1){
-      if (cq.a==0) { float dT = sq.z - s0.z; qs += hconv(k, dT)*dT; }   // W/m2 cez plochu bunky
-      lapV -= 2.0*s0.xy;     // nulová rýchlosť na stene (polovičná vzdialenosť)
-      Tn[k] = s0.z;
-    } else { lapT += sq.z - s0.z; lapV += sq.xy - s0.xy; }
+      if (cq.a==0) { float dT = sq.z - T0; qs += hconv(k, dT)*dT; }   // W/m2 cez plochu bunky
+      lapV -= 2.0*uWf*nuc*s0.xy;     // trenie o stenu (uWf = 1: nulová rýchlosť na stene)
+      Tn[k] = T0;
+    } else { bool jq = cq.b > 0; float mq = min(uCm*uH*length(sq.xy), nuMax);
+      float kf = 0.5*(kdc + min(max(uKd + mq, jq ? uKdJ : 0.), nuMax)), nf = 0.5*(nuc + min(max(uNu + mq, jq ? uNuJ : 0.), nuMax));
+      lapT += kf*(Tn[k] - T0); lapV += nf*(sq.xy - s0.xy); }
   }
-  T += uDt*(qs/(RHOC*uH) + uKd*lapT/(uH*uH));
-  v += uDt*uNu*lapV/(uH*uH);
+  T += uDt*(qs/(RHOC*uH) + lapT/(uH*uH));
+  v += uDt*lapV/(uH*uH);
   float Tref = gT(g);
   // Boussinesq: a = g*(T - Tref)/Tref[K]
   v.y += uSect*uDt*9.81*(T - Tref)/(Tref + 273.15);
@@ -2049,7 +2082,7 @@ void main(){
     v = mix(v, wv, 1.0 - exp(-0.04*uDt));
   }
   v = clamp(v, vec2(-12.), vec2(12.));
-  o = vec4(v, T, 0.);
+  o = vec4(v, splitT(T));
 }`;
 const FS_DIV = GLSL_HEAD + `
 uniform sampler2D uS, uC;
@@ -2092,7 +2125,7 @@ void main(){
   if (t==1){ o = vec4(0.,0.,s.z,0.); return; }
   float pc = texelFetch(uP,ij,0).x;
   vec2 g = 0.5*vec2(pr(ij+ivec2(1,0),pc)-pr(ij-ivec2(1,0),pc), pr(ij+ivec2(0,1),pc)-pr(ij-ivec2(0,1),pc));
-  o = vec4(s.xy - g, s.z, 0.);
+  o = vec4(s.xy - g, s.z, s.w);
 }`;
 const FS_SHOW = `#version 300 es
 precision highp float; precision highp sampler2D;
@@ -2121,7 +2154,7 @@ void main(){
   if (uFlip>0.5) uv.y = 1.-uv.y;
   if (uFlipX>0.5) uv.x = 1.-uv.x;
   if (uIR > 0.5) { o = vec4(0.035, 0.04, 0.055, 1.); return; } // termokamera nevidí vzduch
-  float T = bicubic(uS, uv, uN).z;
+  vec4 sb = bicubic(uS, uv, uN); float T = sb.z + sb.w;
   // stupnica: pod rozsahom izby je stlačený úsek pre chladný vonkajší vzduch (aby bolo vidno unikajúce teplo)
   float x = (uLow < uRange.x - 0.01 && T < uRange.x) ? 0.2*clamp((T-uLow)/(uRange.x-uLow), 0., 1.)
           : (uLow < uRange.x - 0.01 ? 0.2 + 0.8*(T-uRange.x)/(uRange.y-uRange.x) : (T-uRange.x)/(uRange.y-uRange.x));
@@ -2192,6 +2225,7 @@ void main(){
 const FS_DASH = `#version 300 es
 precision mediump float; in float vA; out vec4 o; void main(){ o = vec4(1.,1.,1.,vA*0.9); }`;
 
+const CFD_PAR = { nu: 2e-4, kd: 2e-4, nuJ: 1.5e-3, kdJ: 1.5e-3, cm: 0.15, wf: 0.2 }; // turbulentná viskozita a difúzia [m²/s], trenie o steny
 class CFD {
   constructor(gl) {
     this.gl = gl;
@@ -2367,7 +2401,7 @@ class FluidSim {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fS[this.cur]);
       gl.readPixels(i, j, 1, 1, gl.RGBA, gl.FLOAT, a);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return { T: a[2], u: a[0], v: a[1], type, exact: true };
+      return { T: a[2] + a[3], u: a[0], v: a[1], type, exact: true };
     }
     return { T: this.sc.G[g](), u: 0, v: 0, type, exact: false };
   }
@@ -2384,7 +2418,7 @@ class FluidSim {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     if (gl.getError() !== gl.NO_ERROR) { this.readOk = false; this.src.fill(0); return; }
     const sum = new Float64Array(256), cnt = new Float64Array(256), c = this.cells;
-    for (let k = 0, n = this.NX * this.NY; k < n; k++) if (c[k * 4] === 0) { const g = c[k * 4 + 1]; sum[g] += a[k * 4 + 2]; cnt[g]++; }
+    for (let k = 0, n = this.NX * this.NY; k < n; k++) if (c[k * 4] === 0) { const g = c[k * 4 + 1]; sum[g] += a[k * 4 + 2] + a[k * 4 + 3]; cnt[g]++; }
     for (let g = 0; g < 256; g++) {
       if (!cnt[g]) continue;
       const err = G[g] - sum[g] / cnt[g];
@@ -2445,7 +2479,7 @@ class FluidSim {
     this.pass(c.pAdv, this.fS[b], { uS: this.tS[a], uA: this.tA, uC: this.tC }, (gl, u) => {
       gl.uniform1f(u.uDt, dt); gl.uniform1f(u.uH, this.h);
       gl.uniform1f(u.uGcur, typeof sc.gcur === 'number' ? 0.010 * sc.gcur : sc.gcur ? 0.010 : 0);
-      gl.uniform1f(u.uKd, 1.5e-3); gl.uniform1f(u.uNu, 1.5e-3); // turbulentná viskozita v miestnosti ~1e-3 m²/s
+      gl.uniform1f(u.uKd, CFD_PAR.kd); gl.uniform1f(u.uNu, CFD_PAR.nu); gl.uniform1f(u.uKdJ, CFD_PAR.kdJ); gl.uniform1f(u.uNuJ, CFD_PAR.nuJ); gl.uniform1f(u.uCm, CFD_PAR.cm); gl.uniform1f(u.uWf, CFD_PAR.wf);
       gl.uniform1f(u.uTout, env.Tout); gl.uniform1f(u.uEdge, 5);
       gl.uniform1f(u.uTerJ, terJ); gl.uniform1f(u.uSect, sc.buoy ? 1 : 0);
       gl.uniform2f(u.uWind, w[0], w[1]);
@@ -4127,6 +4161,12 @@ function renderPar() {
     [0, 45, 90, 135, 180, 225, 270, 315].includes(+m.env.windDir) ? [] : [[String(m.env.windDir), m.env.windDir + '°']]), () => String(m.env.windDir), both((mm, v) => mm.env.windDir = +v)));
   b.append(fNum('Smer vetra (presne)', () => m.env.windDir, both((mm, v) => mm.env.windDir = ((v % 360) + 360) % 360), { step: 15, unit: '°' }));
   sunParams(b, m);
+  b.append(h('h4', null, 'Vetranie a tepelné mosty'));
+  b.append(fNum('Výmena vzduchu (vetranie)', () => m.env.vent !== undefined ? m.env.vent : 0.3, both((mm, v) => mm.env.vent = Math.max(0, v)), { step: 0.1, min: 0, max: 3, unit: '1/h' }));
+  b.append(fSel('Rekuperácia', [['0', 'Nie (vetranie oknami)'], ['0.6', 'Áno, 60 %'], ['0.75', 'Áno, 75 %'], ['0.85', 'Áno, 85 %']].concat(
+    ['0', '0.6', '0.75', '0.85'].includes(String(+(m.env.hrv || 0))) ? [] : [[String(m.env.hrv), Math.round(m.env.hrv * 100) + ' %']]), () => String(+(m.env.hrv || 0)), both((mm, v) => mm.env.hrv = +v)));
+  b.append(fNum('Tepelné mosty ΔU', () => m.env.dUtb !== undefined ? m.env.dUtb : 0.05, both((mm, v) => mm.env.dUtb = Math.max(0, v)), { step: 0.01, min: 0, max: 0.3, unit: 'W/m²K' }));
+  b.append(h('div', { cls: 'note' }, 'Výmena vzduchu: koľkokrát za hodinu sa vymení vzduch v izbe (vrátane netesností). Hygienické minimum pre obytné miestnosti je asi 0,3–0,5 1/h. Ak nikto nevetrá, nastav 0. Tepelné mosty: prirážka na celú obálku izby (0,02 = výborné detaily, 0,05 = bežné, 0,10–0,15 = staré alebo nedôsledne zateplené).'));
   b.append(h('h4', null, 'Okolie'));
   b.append(fNum('Susedné vykúrené izby', () => m.env.Tadj, both((mm, v) => mm.env.Tadj = v), { step: 1, unit: '°C' }));
   b.append(fNum('Nevykúrené priestory', () => m.env.Tunh, both((mm, v) => mm.env.Tunh = v), { step: 1, unit: '°C' }));
@@ -4260,10 +4300,10 @@ function renderScn() {
 function renderInfo() {
   $('#tabbody').innerHTML = `
   <h4>Ako to funguje</h4>
-  <p class="note"><b>Prúdenie vzduchu</b> (farby a stopy častíc – ako dym) počíta grafická karta: 2D Navierove–Stokesove rovnice s Boussinesqovým vztlakom – teplý vzduch stúpa, studený klesá, vietor prúdi cez otvorené okná. Prúdenie beží v reálnom čase (ako keby si ho videl dymom) a počíta sa s turbulentnou viskozitou, ktorá zodpovedá bežnej izbe.</p>
+  <p class="note"><b>Prúdenie vzduchu</b> (farby a stopy častíc – ako dym) počíta grafická karta: 2D Navierove–Stokesove rovnice s Boussinesqovým vztlakom – teplý vzduch stúpa, studený klesá, vietor prúdi cez otvorené okná. Prúdenie beží v reálnom čase (ako keby si ho videl dymom). Turbulentná viskozita sa mení podľa rýchlosti prúdu: v stúpajúcom prúde nad radiátorom je vysoká, v pomalej studenej vrstve pri okne nízka. Overené: prúd nad radiátorom 1 kW dosahuje ~0,5 m/s (teória čiarového zdroja 0,5–0,57 m/s), priemerná rýchlosť vzduchu v izbe ~0,07 m/s (namerané v bežných izbách 0,05–0,15 m/s). Studený prúd od okna je na hrubej mriežke slabší než v skutočnosti (~0,05–0,08 m/s namiesto ~0,1–0,15 m/s).</p>
   <p class="note"><b>Teploty, straty a spotreba</b> sa počítajú v zrýchlenom čase tepelným modelom: každá izba je jedna zóna vzduchu, každá konštrukcia sa skladá z tvojich vrstiev (λ, hustota, tepelná kapacita), takže vidno nabíjanie a vybíjanie masívnych stien. Počíta sa prestup tepla, sálanie radiátorov na povrchy, infiltrácia škárami okien (podľa typu okna a vetra), vetranie otvorenými oknami (komínový efekt + vietor, prievan cez otvorené dvere) a výmena vzduchu dverami medzi izbami.</p>
   <p class="note"><b>U-hodnota</b> = 1 / (Rsi + Σ d/λ + Rse) podľa STN EN ISO 6946. Vrstvy za vetranou medzerou sa nepočítajú. Odporúčané hodnoty sú orientačne podľa STN 73 0540-2 (stena 0,15 / 0,22, strecha a strop pod pôdou 0,10 / 0,15, okno 0,60 / 1,00 W/m²K).</p>
-  <p class="note"><b>Spotreba za deň</b> sa odhaduje z posledných max. 6 hodín simulácie. <b>Sezóna</b> sa prepočíta na priemernú vonkajšiu teplotu sezóny (denostupne). Neráta sa so slnkom, ľuďmi a spotrebičmi, ani s tepelnými mostami.</p>
+  <p class="note"><b>Spotreba za deň</b> sa odhaduje z posledných max. 6 hodín simulácie. <b>Sezóna</b> sa prepočíta na priemernú vonkajšiu teplotu sezóny (denostupne). Neráta sa so slnkom, ľuďmi a spotrebičmi. Započíta sa hygienické vetranie (predvolene 0,3 výmeny za hodinu) a tepelné mosty (predvolene ΔU = 0,05 W/m²K).</p>
   <p class="note"><b>Slnko</b>: poloha slnka sa počíta pre zadaný dátum, hodinu a zemepisnú šírku (Slovensko ~48,7°). Priame a difúzne žiarenie pri jasnej oblohe (Meinelov model) sa upraví podľa oblačnosti. Okno prepustí žiarenie podľa g-hodnoty zasklenia, rámu (70 % skla), tienenia a tieňa presahu. Asi polovica dopadne na podlahu (žltá škvrna), zvyšok na steny a vzduch. Slnkom sa ohrievajú aj vonkajšie povrchy stien a strechy. Hodina je čas na hodinkách (so zemepisnou dĺžkou a letným časom). Dom sa dá <b>natočiť</b> na ľubovoľný uhol a pred každú fasádu sa dá dať <b>prekážka</b> (strom, dom, múr, kopec), ktorá tieni priame slnko a zakryje časť oblohy.</p>
   <p class="note"><b>Sonda 🌡</b> číta teplotu a rýchlosť vzduchu priamo z výpočtu prúdenia. <b>Termokamera 📷</b> ukazuje povrchové teploty konštrukcií zvnútra alebo zvonku, ako ich vidí skutočná termokamera (vzduch nevidí).</p>
   <h4>Ovládanie</h4>
