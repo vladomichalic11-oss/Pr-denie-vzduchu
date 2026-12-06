@@ -527,8 +527,43 @@ const SHADES = { none: { n: 'Bez tienenia', fc: 1 }, in: { n: 'Vnútorné žalú
 const SKIES = { typical: 'Typická', clear: 'Jasno', partly: 'Polojasno', overcast: 'Zamračené' };
 // relatívna slnečnosť (podiel slnečných hodín) – orientačne Slovensko
 const SUN_FRAC = [0.22, 0.32, 0.38, 0.45, 0.50, 0.53, 0.58, 0.58, 0.50, 0.40, 0.22, 0.17];
+// ---- natočenie domu a prekážky (stromy, susedné domy, kopec) ----
+// m.env.rot = o koľko stupňov je dom otočený v smere hodín: horná strana pôdorysu (N modelu) smeruje na azimut rot
+const COMPASS8 = ['S', 'SV', 'V', 'JV', 'J', 'JZ', 'Z', 'SZ'];
+const COMPASS8_N = ['sever', 'severovýchod', 'východ', 'juhovýchod', 'juh', 'juhozápad', 'západ', 'severozápad'];
+const COMPASS8_ADJ = ['severná', 'severovýchodná', 'východná', 'juhovýchodná', 'južná', 'juhozápadná', 'západná', 'severozápadná'];
+// tr = podiel priameho slnka, ktorý prekážka prepustí (listnatý strom v zime bez lístia prepúšťa viac)
+const OBST_TYPES = {
+  none: { n: 'Žiadna', tr: () => 1 },
+  house: { n: 'Dom / budova', tr: () => 0 },
+  wall: { n: 'Múr / plot', tr: () => 0 },
+  hill: { n: 'Kopec / svah', tr: () => 0 },
+  treeD: { n: 'Listnatý strom', tr: (mo) => (mo >= 5 && mo <= 9) ? 0.2 : (mo === 4 || mo === 10) ? 0.45 : 0.65 },
+  treeE: { n: 'Ihličnatý strom', tr: () => 0.15 },
+};
+function houseRot(m) { return m && m.env ? (+m.env.rot || 0) : 0; }
+function facadeAz(m, side) { return ((SIDE_AZ[side] + houseRot(m)) % 360 + 360) % 360; }
+function cIdx(az) { return Math.round((((az % 360) + 360) % 360) / 45) % 8; }
+function sideShort(m, s) { return COMPASS8[cIdx(facadeAz(m, s))]; }
+function sideAdj(m, s) { return COMPASS8_ADJ[cIdx(facadeAz(m, s))]; }
+function sideDir(m, s) { return COMPASS8_N[cIdx(facadeAz(m, s))]; }
+function obstCfg(m, side) { const o = (solarCfg(m).obs || {})[side]; return o && o.t && o.t !== 'none' && OBST_TYPES[o.t] ? o : null; }
+// uhol obzoru prekážky (°) videný z výšky z nad terénom
+function obstElev(o, z) { return Math.atan(Math.max(0, o.h - z) / Math.max(0.5, o.d)) * 180 / Math.PI; }
+// výška podlahy podlažia nad terénom
+function floorAboveTerrain(m, f) { const lv = levels(m); return (lv.zf[f] || 0) + 0.25; }
+// slnko na fasáde: ožiarenie s prekážkou + podiel výšky [z0, z0+hgt] v tieni prekážky
+function facadeSun(m, sun, side, z0, hgt) {
+  const gam = SIDE_AZ[side], ob = obstCfg(m, side);
+  const tr = ob ? OBST_TYPES[ob.t].tr(sun.clock ? sun.clock.month : 1) : 1;
+  const eps = ob ? obstElev(ob, z0 + hgt / 2) : 0;
+  const ir = irrVertical(sun, gam, eps, tr);
+  const pa = profileAngle(sun, gam);
+  let fB = 0; if (pa !== null && ob) fB = clamp((ob.h - ob.d * Math.tan(pa) - z0) / hgt, 0, 1);
+  return { ir, pa, fB, tr, eps, ob };
+}
 
-function solarCfg(m) { return Object.assign({ on: true, month: 1, day: 15, hour: 8, lat: 48.7, sky: 'typical' }, m.solar || {}); }
+function solarCfg(m) { return Object.assign({ on: true, month: 1, day: 15, hour: 8, lat: 48.7, lon: 19.2, dst: true, sky: 'typical', obs: {} }, m.solar || {}); }
 // hodiny od polnoci 1. dňa simulácie
 function clockAt(m, t) {
   const c = solarCfg(m);
@@ -551,12 +586,18 @@ function sunAt(m, t) {
   const c = solarCfg(m), ck = clockAt(m, t);
   const R = Math.PI / 180, phi = c.lat * R;
   const dec = 23.45 * R * Math.sin(2 * Math.PI * (284 + ck.doy) / 365);
-  const H = 15 * R * (ck.hour - 12);
+  // hodina je čas na hodinkách (SEČ / SELČ) -> slnečný čas: zemepisná dĺžka + časová rovnica + letný čas
+  const Bq = 2 * Math.PI * (ck.doy - 81) / 364;
+  const eot = 9.87 * Math.sin(2 * Bq) - 7.53 * Math.cos(Bq) - 1.5 * Math.sin(Bq);
+  const dst = c.dst !== false && ck.doy >= 88 && ck.doy < 300 ? 1 : 0;
+  const solH = ck.hour - dst + ((c.lon !== undefined ? +c.lon : 19.2) - 15) / 15 + eot / 60;
+  const H = 15 * R * (solH - 12);
   const sinAlt = Math.sin(phi) * Math.sin(dec) + Math.cos(phi) * Math.cos(dec) * Math.cos(H);
   const alt = Math.asin(clamp(sinAlt, -1, 1));
   let cosAz = (Math.sin(dec) - Math.sin(alt) * Math.sin(phi)) / (Math.cos(alt) * Math.cos(phi) + 1e-9);
   let az = Math.acos(clamp(cosAz, -1, 1)) / R;
   if (H > 0) az = 360 - az;
+  const azT = az; az = ((az - houseRot(m)) % 360 + 360) % 360; // azimut v súradniciach modelu (dom môže byť natočený)
   const altD = alt / R;
   let dni = 0, dhi = 0;
   if (c.on && altD > 0.5) {
@@ -569,14 +610,16 @@ function sunAt(m, t) {
     else { dni = 0; dhi = 0.28 * ghiC; }
   }
   const ghi = dni * Math.max(0, Math.sin(alt)) + dhi;
-  return { alt: altD, az, dni, dhi, ghi, up: altD > 0.5, on: c.on, clock: ck };
+  return { alt: altD, az, azT, solH, dst, dni, dhi, ghi, up: altD > 0.5, on: c.on, clock: ck };
 }
 // ožiarenie zvislej plochy s azimutom normály gam [W/m2]: priame, difúzne
-function irrVertical(sun, gam) {
+function irrVertical(sun, gam, eps = 0, tr = 1) {
   if (!sun.up) return { dir: 0, dif: 0, cos: 0 };
   const R = Math.PI / 180;
   const cs = Math.cos(sun.alt * R) * Math.cos((sun.az - gam) * R);
-  return { dir: sun.dni * Math.max(0, cs), dif: 0.5 * sun.dhi + 0.5 * 0.2 * sun.ghi, cos: cs };
+  // prekážka s uhlom obzoru eps zakryje časť oblohy, ktorú fasáda vidí: 0,5·(1 − sin eps)
+  const sky = 1 - (1 - tr) * Math.sin(eps * R);
+  return { dir: sun.dni * Math.max(0, cs), dif: 0.5 * sun.dhi * sky + 0.5 * 0.2 * sun.ghi, cos: cs };
 }
 // uhol profilu (v rovine kolmej na fasádu) – pre tieň presahu a lúč v reze
 function profileAngle(sun, gam) {
@@ -593,18 +636,20 @@ function winOverhang(m, w) {
 }
 // slnečný zisk okna [W]: celkový, priamy a zatienený podiel
 function windowSolar(m, sun, w) {
-  const r = roomById(m, w.room); if (!r || !sun.up) return { Q: 0, Qdir: 0, shade: 0 };
-  if (r.sides[w.side].b !== 'ext') return { Q: 0, Qdir: 0, shade: 0 };
-  const gam = SIDE_AZ[w.side], ir = irrVertical(sun, gam);
+  const r = roomById(m, w.room); if (!r || !sun.up) return { Q: 0, Qdir: 0, shade: 0, shadeB: 0, tr: 1 };
+  if (r.sides[w.side].b !== 'ext') return { Q: 0, Qdir: 0, shade: 0, shadeB: 0, tr: 1 };
+  const z0 = floorAboveTerrain(m, r.f) + w.sill;
+  const fs = facadeSun(m, sun, w.side, z0, w.h), ir = fs.ir, pa = fs.pa;
   let shade = 0;
-  const pa = profileAngle(sun, gam), oh = winOverhang(m, w);
+  const oh = winOverhang(m, w);
   if (pa !== null && oh.d > 0) shade = clamp((oh.d * Math.tan(pa) - oh.gap) / w.h, 0, 1);
+  const shadeB = Math.min(fs.fB, 1 - shade), tr = fs.tr;
   const g = w.state === 'open' ? 0.95 : WIN_TYPES[w.type].g;
   const fc = (SHADES[w.shade || 'none'] || SHADES.none).fc;
   const Ag = 0.7 * w.w * w.h; // zasklená plocha bez rámu
-  const Qdir = Ag * g * fc * ir.dir * (1 - shade);
+  const Qdir = Ag * g * fc * ir.dir * Math.max(0, 1 - shade - shadeB * (1 - tr));
   const Q = Qdir + Ag * g * fc * ir.dif;
-  return { Q, Qdir, shade, ir };
+  return { Q, Qdir, shade, shadeB, tr, ir, obst: fs.ob };
 }
 
 'use strict';
@@ -855,7 +900,7 @@ function buildThermal(model) {
         const A = (fr.b - fr.a) * h - openArea(fr.a, fr.b);
         const ext = r.sides[s].b === 'ext';
         addMassive({ key: `W|${r.id}|${s}|${fr.a.toFixed(2)}`, kind: 'wall', asmKind: ext ? 'wall' : 'iwall', cat: 'stena', asm: asmId,
-          label: `${r.name}: ${SIDE_NAMES[s]} stena` + (ext ? '' : r.sides[s].b === 'adj' ? ' (k susedovi)' : ' (k nevykúr.)'),
+          label: `${r.name}: ${sideAdj(model, s)} stena` + (ext ? '' : r.sides[s].b === 'adj' ? ' (k susedovi)' : ' (k nevykúr.)'),
           A, a: r.id, b: bz, meta: { room: r.id, side: s, a: fr.a, b: fr.b, f: r.f } });
         for (const op of opens) if (inSeg(op, fr.a, fr.b)) {
           if (op.win) {
@@ -977,7 +1022,7 @@ function solveEl(el, Ta, Tb, dt) {
   for (let i = n - 2; i >= 0; i--) T[i] = (d[i] - c[i] * T[i + 1]) / b[i];
 }
 
-function windVec(env) { const th = env.windDir * Math.PI / 180; return [-Math.sin(th), Math.cos(th)]; }
+function windVec(env) { const th = (env.windDir - (+env.rot || 0)) * Math.PI / 180; return [-Math.sin(th), Math.cos(th)]; } // smer vetra v súradniciach modelu
 function cpOf(env, n) {
   const w = windVec(env); const cs = -(w[0] * n[0] + w[1] * n[1]);
   return cs > 0 ? 0.7 * cs : 0.3 * cs - 0.2;
@@ -1196,7 +1241,7 @@ function stepThermal(S, dt) {
         if (Af > 0) { for (const [e, sd] of fl) { const q = 0.5 * Q / Af; if (sd === 0) e.srcA += q; else e.srcB += q; } rad[zi] += 0.3 * Q; conv[zi] += 0.2 * Q; }
         else { rad[zi] += 0.8 * Q; conv[zi] += 0.2 * Q; }
       } else if (Z[el.bi].id === 'OUT' && !el.massless) {
-        if (el.kind === 'wall' && el.meta.side) { const ir = irrVertical(sun, SIDE_AZ[el.meta.side]); el.srcB += 0.6 * (ir.dir + ir.dif); }
+        if (el.kind === 'wall' && el.meta.side) { const hf = floorH(m, el.meta.f || 0), fs = facadeSun(m, sun, el.meta.side, floorAboveTerrain(m, el.meta.f || 0), hf); el.srcB += 0.6 * (fs.ir.dir * (1 - fs.fB * (1 - fs.tr)) + fs.ir.dif); }
         else if (el.kind === 'roof') el.srcB += 0.8 * sun.ghi;
         else if (el.kind === 'gable') el.srcB += 0.6 * 0.5 * sun.ghi;
       }
@@ -1345,7 +1390,8 @@ function beamSection(m, sun, w, zf, inner, inward) {
   if (!sun || !sun.up) return null;
   const pa = profileAngle(sun, SIDE_AZ[w.side]); if (pa === null) return null;
   const ws = windowSolar(m, sun, w); if (ws.Qdir < 2) return null;
-  const zS = zf + w.sill, zT = zf + w.sill + w.h * (1 - ws.shade);
+  const cutB = ws.tr < 0.05 ? ws.shadeB : 0;
+  const zS = zf + w.sill + w.h * cutB, zT = zf + w.sill + w.h * (1 - ws.shade);
   if (zT - zS < 0.02) return null;
   const t = Math.tan(pa);
   const s1 = inner + inward * (zS - zf) / t, s2 = inner + inward * (zT - zf) / t;
@@ -1359,7 +1405,8 @@ function beamPlan(m, sun, w, R) {
   const a = ln.a + w.pos, b = a + w.w;
   const P = (u) => ln.along === 'x' ? [u, ln.c] : [ln.c, u];
   const sx = Math.sin(sun.az * D), sy = -Math.cos(sun.az * D), k = 1 / Math.tan(Math.max(1, sun.alt) * D);
-  const z1 = w.sill, z2 = w.sill + w.h * (1 - ws.shade);
+  const z1 = w.sill + w.h * (ws.tr < 0.05 ? ws.shadeB : 0), z2 = w.sill + w.h * (1 - ws.shade);
+  if (z2 - z1 < 0.02) return null;
   const off = (z) => [-sx * z * k, -sy * z * k];
   const Pa = P(a), Pb = P(b), o1 = off(z1), o2 = off(z2);
   return { poly: [[Pa[0] + o1[0], Pa[1] + o1[1]], [Pb[0] + o1[0], Pb[1] + o1[1]], [Pb[0] + o2[0], Pb[1] + o2[1]], [Pa[0] + o2[0], Pa[1] + o2[1]]], I: ws.Qdir / (0.7 * w.w * w.h) };
@@ -1684,7 +1731,7 @@ function buildScene(model, S, view, floorSel, zPlan) {
     const wv = windVec(env);
     sc.wind = () => { const c = ax === 'y' ? wv[1] : wv[0]; return [c * env.wind, 0]; };
     sc.terrainZ = zTer;
-    sc.axisLabel = ax === 'y' ? ['S', 'J'] : ['Z', 'V'];
+    sc.axisLabel = ax === 'y' ? [sideShort(model, 'N'), sideShort(model, 'S')] : [sideShort(model, 'W'), sideShort(model, 'E')];
     sc.cutPos = pos; sc.cutAxis = ax;
   } else {
     // ===================== PÔDORYS =====================
@@ -3112,7 +3159,16 @@ function drawHUD(s, idx) {
     const lab0 = s.scene.axisLabel || ['', '']; const lab = m.cut.mirror ? [lab0[1], lab0[0]] : lab0;
     ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.fillText(lab[0], A.x + 6, A.y + A.h * 0.55);
     ctx.textAlign = 'right'; ctx.fillText(lab[1], A.x + A.w - 6, A.y + A.h * 0.55);
-  } else { ctx.textAlign = 'center'; ctx.fillText('S ↑', cx - 44, cy - 10); }
+  } else {
+    // šípka na sever (natočená podľa domu)
+    const rt = houseRot(m) * Math.PI / 180, ux = -Math.sin(rt), uy = -Math.cos(rt), nx = cx - 62, ny = cy + 7;
+    ctx.fillStyle = 'rgba(11,15,23,0.72)'; rr(ctx, nx - 24, ny - 31, 48, 62, 8); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(nx, ny, 17, 0, 7); ctx.stroke();
+    ctx.fillStyle = '#e8483f'; ctx.beginPath(); ctx.moveTo(nx + ux * 16, ny + uy * 16); ctx.lineTo(nx - uy * 5, ny + ux * 5); ctx.lineTo(nx + uy * 5, ny - ux * 5); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#9aa6b8'; ctx.beginPath(); ctx.moveTo(nx - ux * 16, ny - uy * 16); ctx.lineTo(nx - uy * 5, ny + ux * 5); ctx.lineTo(nx + uy * 5, ny - ux * 5); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '700 11px system-ui';
+    const lx = clamp(nx + ux * 26, nx - 18, nx + 18), ly = clamp(ny + uy * 26, ny - 25, ny + 25); ctx.fillText('S', lx, ly);
+  }
 }
 
 // ---------- slučka ----------
@@ -3151,6 +3207,7 @@ function frame(ts) {
   if (ts - App.lastUI > 400) { App.lastUI = ts; updateClock(); if ($('#drawer').classList.contains('open') && App.tab === 'out') renderOut(true); if (App.cardFn) App.cardFn(true); }
   requestAnimationFrame(frame);
 }
+function fmtHM(hh) { if (hh === undefined || isNaN(hh)) return '–'; hh = ((hh % 24) + 24) % 24; const H = Math.floor(hh), M = Math.round((hh - H) * 60); return (M === 60 ? H + 1 : H) + ':' + String(M % 60).padStart(2, '0'); }
 function updateClock() {
   const s = App.scen[0]; if (!s || !s.S) return;
   const m = s.model;
@@ -3195,7 +3252,8 @@ function updateCutBar() {
   if (App.view !== 'section' || !App.scen[0]) { bar.style.display = 'none'; return; }
   bar.style.display = 'flex';
   const m = App.scen[0].model, d = cutDir(m);
-  bar.querySelectorAll('button[data-c]').forEach(b => b.classList.toggle('on', b.dataset.c === d));
+  const fromSide = { J: 'S', S: 'N', Z: 'W', V: 'E' };
+  bar.querySelectorAll('button[data-c]').forEach(b => { b.classList.toggle('on', b.dataset.c === d); b.textContent = 'Od ' + sideShort(m, fromSide[b.dataset.c]); });
   const rg = $('#cutPos'), r = cutRange(m);
   rg.min = r[0]; rg.max = r[1]; rg.step = 0.05;
   if (document.activeElement !== rg) rg.value = m.cut.pos;
@@ -3739,7 +3797,7 @@ function roomSheet(r) {
     b.append(fNum('Hĺbka', () => r.d, v => r.d = v, { step: 0.1, min: 1, max: 30, unit: 'm', after: () => changed('rebuild') }));
     b.append(fNum('Počiatočná teplota', () => r.T0, v => r.T0 = v, { step: 0.5, unit: '°C', after: () => changed('rebuild') }));
     b.append(h('h4', null, 'Steny (ak nesusedia s inou izbou)'));
-    for (const s of SIDES) b.append(fSeg(SIDE_NAMES[s][0].toUpperCase() + SIDE_NAMES[s].slice(1) + ' stena', [['ext', 'Exteriér'], ['adj', 'Vykúr. sused'], ['unh', 'Nevykúrené']], () => r.sides[s].b, v => { r.sides[s].b = v; r.sides[s].asm = null; }, () => changed('rebuild')));
+    for (const s of SIDES) b.append(fSeg(sideAdj(curModel(), s)[0].toUpperCase() + sideAdj(curModel(), s).slice(1) + ' stena', [['ext', 'Exteriér'], ['adj', 'Vykúr. sused'], ['unh', 'Nevykúrené']], () => r.sides[s].b, v => { r.sides[s].b = v; r.sides[s].asm = null; }, () => changed('rebuild')));
     b.append(h('div', { cls: 'note' }, 'Steny, ktoré sa dotýkajú inej izby, sa automaticky stanú vnútornými stenami.'));
     const bt = h('div', { cls: 'btns' });
     bt.append(h('button', { on: { click: () => { closeSheet(); addHeater(r); } } }, '+ Zdroj tepla'));
@@ -3770,7 +3828,7 @@ function wallSheet(r, side, el, shared) {
     }, Object.assign(() => removeInnerWall(m, App.edit, r, side, el, false), { label: 'Odstrániť' }));
     return;
   }
-  openSheet(r.name + ' – ' + SIDE_NAMES[side] + ' stena', (b) => {
+  openSheet(r.name + ' – ' + sideAdj(m, side) + ' stena', (b) => {
     const sd = r.sides[side];
     b.append(fSeg('Za stenou je', [['ext', 'Exteriér'], ['adj', 'Vykúrený sused'], ['unh', 'Nevykúrené']], () => sd.b, v => { sd.b = v; sd.asm = null; }, () => { changed('rebuild'); rerenderSheet(); }));
     const kind = sd.b === 'ext' ? 'wall' : 'iwall';
@@ -4088,7 +4146,7 @@ function renderPar() {
   b.append(fSeg('Zobrazenie prúdenia', [['trails', 'Stopy častíc'], ['dash', 'Čiarky'], ['none', 'Len teplota']], () => App.flowVis, v => { App.flowVis = v; }));
   b.append(fSeg('Kvalita prúdenia', [['low', 'Nízka'], ['mid', 'Stredná'], ['high', 'Vysoká']], () => App.quality, v => { App.quality = v; }, () => rebuildAll(true)));
   b.append(h('h4', null, 'Rez'));
-  b.append(fSeg('Pohľad na rez', [['J', 'Od juhu'], ['S', 'Od severu'], ['Z', 'Od západu'], ['V', 'Od východu']], () => cutDir(m), v => setCut(v), () => setTimeout(renderTab, 50)));
+  b.append(fSeg('Pohľad na rez', [['J', 'Od ' + sideShort(m, 'S')], ['S', 'Od ' + sideShort(m, 'N')], ['Z', 'Od ' + sideShort(m, 'W')], ['V', 'Od ' + sideShort(m, 'E')]], () => cutDir(m), v => setCut(v), () => setTimeout(renderTab, 50)));
   const bb = modelBounds(m);
   b.append(fNum(m.cut.axis === 'y' ? 'Poloha rezu (x)' : 'Poloha rezu (y)', () => m.cut.pos, v => { for (const s of App.scen) s.model.cut.pos = v; }, { step: 0.1, min: (m.cut.axis === 'y' ? bb.x0 : bb.y0) + 0.05, max: (m.cut.axis === 'y' ? bb.x1 : bb.y1) - 0.05, unit: 'm', after: () => { rebuildAll(true); updateCutBar(); } }));
   b.append(h('h4', null, 'Ceny energie'));
@@ -4206,7 +4264,7 @@ function renderInfo() {
   <p class="note"><b>Teploty, straty a spotreba</b> sa počítajú v zrýchlenom čase tepelným modelom: každá izba je jedna zóna vzduchu, každá konštrukcia sa skladá z tvojich vrstiev (λ, hustota, tepelná kapacita), takže vidno nabíjanie a vybíjanie masívnych stien. Počíta sa prestup tepla, sálanie radiátorov na povrchy, infiltrácia škárami okien (podľa typu okna a vetra), vetranie otvorenými oknami (komínový efekt + vietor, prievan cez otvorené dvere) a výmena vzduchu dverami medzi izbami.</p>
   <p class="note"><b>U-hodnota</b> = 1 / (Rsi + Σ d/λ + Rse) podľa STN EN ISO 6946. Vrstvy za vetranou medzerou sa nepočítajú. Odporúčané hodnoty sú orientačne podľa STN 73 0540-2 (stena 0,15 / 0,22, strecha a strop pod pôdou 0,10 / 0,15, okno 0,60 / 1,00 W/m²K).</p>
   <p class="note"><b>Spotreba za deň</b> sa odhaduje z posledných max. 6 hodín simulácie. <b>Sezóna</b> sa prepočíta na priemernú vonkajšiu teplotu sezóny (denostupne). Neráta sa so slnkom, ľuďmi a spotrebičmi, ani s tepelnými mostami.</p>
-  <p class="note"><b>Slnko</b>: poloha slnka sa počíta pre zadaný dátum, hodinu a zemepisnú šírku (Slovensko ~48,7°). Priame a difúzne žiarenie pri jasnej oblohe (Meinelov model) sa upraví podľa oblačnosti. Okno prepustí žiarenie podľa g-hodnoty zasklenia, rámu (70 % skla), tienenia a tieňa presahu. Asi polovica dopadne na podlahu (žltá škvrna), zvyšok na steny a vzduch. Slnkom sa ohrievajú aj vonkajšie povrchy stien a strechy.</p>
+  <p class="note"><b>Slnko</b>: poloha slnka sa počíta pre zadaný dátum, hodinu a zemepisnú šírku (Slovensko ~48,7°). Priame a difúzne žiarenie pri jasnej oblohe (Meinelov model) sa upraví podľa oblačnosti. Okno prepustí žiarenie podľa g-hodnoty zasklenia, rámu (70 % skla), tienenia a tieňa presahu. Asi polovica dopadne na podlahu (žltá škvrna), zvyšok na steny a vzduch. Slnkom sa ohrievajú aj vonkajšie povrchy stien a strechy. Hodina je čas na hodinkách (so zemepisnou dĺžkou a letným časom). Dom sa dá <b>natočiť</b> na ľubovoľný uhol a pred každú fasádu sa dá dať <b>prekážka</b> (strom, dom, múr, kopec), ktorá tieni priame slnko a zakryje časť oblohy.</p>
   <p class="note"><b>Sonda 🌡</b> číta teplotu a rýchlosť vzduchu priamo z výpočtu prúdenia. <b>Termokamera 📷</b> ukazuje povrchové teploty konštrukcií zvnútra alebo zvonku, ako ich vidí skutočná termokamera (vzduch nevidí).</p>
   <h4>Ovládanie</h4>
   <p class="note">Ťuknutím na čokoľvek v simulácii zobrazíš údaje (okno vieš rovno otvoriť). V <b>Editore</b> v pôdoryse ťahaj izby a ich rohy (mriežka 10 cm), ťuknutím na stenu, okno, strop alebo strechu priradíš skladbu. Dvojprstom sa nepribližuje – zväčši si okno telefónu na šírku.</p>
@@ -4727,8 +4785,42 @@ function sunParams(b, m) {
   b.append(fSeg('Obloha', Object.entries(SKIES), () => c.sky, set((o, v) => o.sky = v)));
   b.append(h('div', { cls: 'btns' }, h('button', { on: { click: openWeather } }, 'Počasie a čas – rýchle nastavenie')));
   b.append(fNum('Zemepisná šírka', () => c.lat, set((o, v) => o.lat = v), { step: 0.5, min: 35, max: 60, unit: '° s. š.' }));
+  b.append(fNum('Zemepisná dĺžka', () => c.lon, set((o, v) => o.lon = v), { step: 0.5, min: -10, max: 40, unit: '° v. d.' }));
+  b.append(fSeg('Letný čas (apríl–október)', [['1', 'Áno'], ['0', 'Nie']], () => c.dst !== false ? '1' : '0', set((o, v) => o.dst = v === '1')));
+  b.append(h('div', { cls: 'note' }, 'Hodina je čas na hodinkách. Slnečný čas sa dopočíta zo zemepisnej dĺžky (Bratislava 17,1°, Banská Bystrica 19,1°, Košice 21,3°) a letného času.'));
   b.append(fNum('Denný výkyv teploty vonku', () => m.env.Tamp || 0, (v) => { for (const s of App.scen) s.model.env.Tamp = v; autosave(); }, { step: 1, min: 0, max: 10, unit: '± K' }));
   b.append(h('div', { cls: 'note' }, 'Teplota vonku potom kolíše okolo zadanej hodnoty: najchladnejšie ráno, najteplejšie o 15:00. Zmena dátumu a času sa prejaví po Resete.'));
+  houseOrientParams(b, m);
+  obstacleParams(b, m);
+}
+// ---------- natočenie domu ----------
+function houseOrientParams(b, m) {
+  b.append(h('h4', null, 'Natočenie domu'));
+  const setRot = (v) => { for (const s of App.scen) s.model.env.rot = ((Math.round(v) % 360) + 360) % 360; autosave(); App.sunLast = null; rebuildAll(true); updateCutBar(); updateClock(); };
+  b.append(fSel('Horná strana pôdorysu smeruje na', COMPASS8_N.map((n, i) => [String(i * 45), n + ' (' + i * 45 + '°)']).concat(
+    houseRot(m) % 45 ? [[String(houseRot(m)), houseRot(m) + '°']] : []), () => String(houseRot(m)), v => setRot(+v), () => renderTab()));
+  b.append(fNum('Natočenie presne', () => houseRot(m), setRot, { step: 5, unit: '°', after: () => renderTab() }));
+  const lab = { N: 'Hore', E: 'Vpravo', S: 'Dole', W: 'Vľavo' };
+  b.append(h('div', { cls: 'note' }, 'Fasády: ' + SIDES.map(sd => `${lab[sd]} → ${sideDir(m, sd)} (${fmt(facadeAz(m, sd), 0)}°)`).join(', ') +
+    '. Tip: natoč dom podľa mapy (napr. Google Maps). 0° = horná strana na sever, 90° = na východ.'));
+}
+// ---------- prekážky pred fasádami (tieň) ----------
+function obstacleParams(b, m) {
+  b.append(h('h4', null, 'Prekážky, ktoré tienia'));
+  b.append(h('div', { cls: 'note' }, 'Strom, susedný dom alebo kopec pred fasádou. Výška sa meria od terénu, vzdialenosť od steny domu. Prekážka sa berie ako široká cez celú fasádu. Listnatý strom v zime bez lístia prepustí asi 65 % slnka, v lete asi 20 %.'));
+  const lab = { N: 'hore', E: 'vpravo', S: 'dole', W: 'vľavo' };
+  for (const sd of SIDES) {
+    const get = () => { const c = solarCfg(m); return (c.obs && c.obs[sd]) || { t: 'none', h: 8, d: 6 }; };
+    const setO = (fn) => (v) => { for (const s of App.scen) { s.model.solar = solarCfg(s.model); const o = s.model.solar.obs = Object.assign({}, s.model.solar.obs); o[sd] = Object.assign({ t: 'none', h: 8, d: 6 }, o[sd]); fn(o[sd], v); } autosave(); App.sunLast = null; };
+    const name = sideAdj(m, sd); const cap = name[0].toUpperCase() + name.slice(1) + ' fasáda (' + lab[sd] + ')';
+    b.append(fSel(cap, Object.entries(OBST_TYPES).map(([k, v]) => [k, v.n]), () => get().t, setO((o, v) => o.t = v), () => renderTab()));
+    if (get().t !== 'none') {
+      b.append(fNum('Výška prekážky', () => get().h, setO((o, v) => o.h = Math.max(0, v)), { step: 0.5, min: 0, max: 100, unit: 'm' }));
+      b.append(fNum('Vzdialenosť od domu', () => get().d, setO((o, v) => o.d = Math.max(0.5, v)), { step: 0.5, min: 0.5, max: 200, unit: 'm' }));
+      const o = get(), z = floorAboveTerrain(m, 0) + 1;
+      b.append(h('div', { cls: 'note' }, `Z prízemia (1 m nad podlahou) vidno prekážku do výšky ${fmt(obstElev(o, z), 0)}° nad obzorom. Slnko na poludnie: v decembri ~${fmt(90 - solarCfg(m).lat - 23.4, 0)}°, v marci ~${fmt(90 - solarCfg(m).lat, 0)}°, v júni ~${fmt(90 - solarCfg(m).lat + 23.4, 0)}°.`));
+    }
+  }
 }
 function winSunRows(b, w) {
   b.append(h('h4', null, 'Slnko a tienenie'));
@@ -4736,8 +4828,10 @@ function winSunRows(b, w) {
   const oh = winOverhang(curModel(), w);
   b.append(fNum('Presah nad oknom', () => w.oh !== undefined && w.oh !== null ? w.oh : oh.d, v => { w.oh = v; autosave(); }, { step: 0.1, min: 0, max: 3, unit: 'm' }));
   const S = curScen().S, ws = S && S.sun ? windowSolar(curModel(), S.sun, w) : null;
-  b.append(h('div', { cls: 'note' }, `Okno smeruje na ${{ N: 'sever', E: 'východ', S: 'juh', W: 'západ' }[w.side]} (g = ${fmt(WIN_TYPES[w.type].g, 2)}). ` +
-    (ws && ws.Q > 1 ? `Teraz prepúšťa ${fmtW(ws.Q)} zo slnka` + (ws.shade > 0.02 ? `, presah tieni ${fmt(ws.shade * 100, 0)} % výšky.` : '.') : 'Teraz doň nesvieti slnko.')));
+  const mm = curModel(), ob = obstCfg(mm, w.side);
+  b.append(h('div', { cls: 'note' }, `Okno smeruje na ${sideDir(mm, w.side)} (${fmt(facadeAz(mm, w.side), 0)}°, g = ${fmt(WIN_TYPES[w.type].g, 2)}). ` +
+    (ob ? `Pred fasádou: ${OBST_TYPES[ob.t].n.toLowerCase()} ${fmt(ob.h, 1)} m vo vzdialenosti ${fmt(ob.d, 1)} m. ` : '') +
+    (ws && ws.Q > 1 ? `Teraz prepúšťa ${fmtW(ws.Q)} zo slnka` + (ws.shade > 0.02 ? `, presah tieni ${fmt(ws.shade * 100, 0)} % výšky` : '') + (ws.shadeB > 0.02 ? `, prekážka tieni ${fmt(ws.shadeB * 100, 0)} % výšky` + (ws.tr > 0.05 ? ` (prepustí ${fmt(ws.tr * 100, 0)} %)` : '') : '') + '.' : 'Teraz doň nesvieti slnko.')));
 }
 
 // ---------- tepelné toky: šípky cez konštrukcie a vetranie ----------
@@ -4833,7 +4927,7 @@ function openWeather() {
     b.append(fNum('Vietor', () => m.env.wind, (v) => { for (const s of App.scen) s.model.env.wind = v; autosave(); }, { step: 0.5, min: 0, max: 20, unit: 'm/s' }));
     b.append(fSel('Vietor fúka od', [[0, 'severu'], [45, 'severovýchodu'], [90, 'východu'], [135, 'juhovýchodu'], [180, 'juhu'], [225, 'juhozápadu'], [270, 'západu'], [315, 'severozápadu']].map(([v, t]) => [String(v), t]), () => String(m.env.windDir), (v) => { for (const s of App.scen) s.model.env.windDir = +v; autosave(); }));
     const S = App.scen[0].S, sn = S.sun;
-    if (sn) b.append(h('div', { cls: 'note' }, sn.up ? `Teraz: slnko ${fmt(sn.alt, 0)}° nad obzorom, azimut ${fmt(sn.az, 0)}°, priame žiarenie ${fmt(sn.dni, 0)} W/m², na vodorovnú plochu ${fmt(sn.ghi, 0)} W/m².` : 'Teraz je noc – slnko je pod obzorom.'));
+    if (sn) b.append(h('div', { cls: 'note' }, sn.up ? `Teraz: slnko ${fmt(sn.alt, 0)}° nad obzorom, azimut ${fmt(sn.azT !== undefined ? sn.azT : sn.az, 0)}° (${COMPASS8_N[cIdx(sn.azT !== undefined ? sn.azT : sn.az)]}), slnečný čas ${fmtHM(sn.solH)}, priame žiarenie ${fmt(sn.dni, 0)} W/m², na vodorovnú plochu ${fmt(sn.ghi, 0)} W/m².` : 'Teraz je noc – slnko je pod obzorom.'));
   });
 }
 
